@@ -4,7 +4,8 @@ LLM Provider Router - handles multiple LLM backends
 """
 
 import httpx
-from typing import List, Dict, Any, Optional
+import json
+from typing import List, Dict, Any, Optional, AsyncGenerator
 
 from config import Config
 
@@ -38,7 +39,35 @@ class LLMRouter:
         else:
             # OpenAI-compatible API (OpenRouter, OpenAI, Groq, local)
             return await self._chat_openai_compatible(messages, model, provider_config, provider)
-    
+
+    async def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        **kwargs
+    ) -> AsyncGenerator[str, None]:
+        """Stream chat response from LLM provider"""
+        provider = provider or self.config.llm.active_provider
+        model = model or self.config.llm.active_model
+
+        provider_config = self.config.llm.providers.get(provider)
+        if not provider_config:
+            raise ValueError(f"Unknown provider: {provider}")
+
+        if provider == "ollama":
+            # Basic non-streaming fallback for now if not implemented
+             response = await self._chat_ollama(messages, model, provider_config)
+             yield response
+        elif provider == "anthropic":
+             # Basic non-streaming fallback
+             response = await self._chat_anthropic(messages, model, provider_config)
+             yield response
+        else:
+            # OpenAI-compatible API (OpenRouter, OpenAI, Groq, local)
+            async for chunk in self._chat_openai_compatible_stream(messages, model, provider_config, provider):
+                yield chunk
+
     async def _chat_openai_compatible(
         self,
         messages: List[Dict[str, str]],
@@ -78,6 +107,58 @@ class LLMRouter:
             
             result = response.json()
             return result["choices"][0]["message"]["content"]
+
+    async def _chat_openai_compatible_stream(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        provider_config,
+        provider_name: str
+    ) -> AsyncGenerator[str, None]:
+        """Stream Chat with OpenAI-compatible API"""
+        headers = {
+            "Content-Type": "application/json"
+        }
+
+        if provider_config.api_key:
+            headers["Authorization"] = f"Bearer {provider_config.api_key}"
+
+        if provider_name == "openrouter":
+            headers["HTTP-Referer"] = "https://voice-service.local"
+            headers["X-Title"] = "Voice Service"
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": 4096,
+            "temperature": 0.7,
+            "stream": True
+        }
+
+        async with httpx.AsyncClient(timeout=120) as client:
+            async with client.stream(
+                "POST",
+                f"{provider_config.base_url}/chat/completions",
+                headers=headers,
+                json=payload
+            ) as response:
+                if response.status_code != 200:
+                    error_text = await response.aread()
+                    raise Exception(f"LLM error ({provider_name}): {response.status_code} - {error_text}")
+
+                async for line in response.aiter_lines():
+                    if line.startswith("data: "):
+                        line = line[6:]  # Remove "data: " prefix
+                        if line.strip() == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(line)
+                            delta = data["choices"][0].get("delta", {})
+                            content = delta.get("content", "")
+                            if content:
+                                yield content
+                        except json.JSONDecodeError:
+                            continue
     
     async def _chat_ollama(
         self,

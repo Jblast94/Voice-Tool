@@ -13,6 +13,13 @@ class VoiceChat {
     this.audioChunks = [];
     this.conversationHistory = [];
     
+    // Audio Queue for Streaming
+    this.audioQueue = [];
+    this.isPlayingAudio = false;
+
+    // Current streaming message
+    this.currentStreamedMessage = null;
+
     // TTS settings
     this.ttsSettings = {
       exaggeration: 0.5,
@@ -249,11 +256,24 @@ class VoiceChat {
         break;
         
       case 'response':
+        // Full response (fallback)
         this.addMessage('assistant', data.text);
         break;
+
+      case 'response_chunk':
+        this.handleResponseChunk(data.text);
+        break;
+
+      case 'response_complete':
+         this.currentStreamedMessage = null;
+         break;
         
       case 'audio':
         this.playAudio(data.audio_base64);
+        break;
+
+      case 'audio_chunk':
+        this.queueAudio(data.audio_base64);
         break;
     }
   }
@@ -439,6 +459,20 @@ class VoiceChat {
     this.chatMessages.appendChild(messageDiv);
     this.scrollToBottom();
   }
+
+  handleResponseChunk(text) {
+    const welcome = this.chatMessages.querySelector('.welcome-message');
+    if (welcome) welcome.remove();
+
+    if (!this.currentStreamedMessage) {
+      this.currentStreamedMessage = document.createElement('div');
+      this.currentStreamedMessage.className = 'message assistant';
+      this.chatMessages.appendChild(this.currentStreamedMessage);
+    }
+
+    this.currentStreamedMessage.textContent += text;
+    this.scrollToBottom();
+  }
   
   addStatusMessage(message) {
     const messageDiv = document.createElement('div');
@@ -459,6 +493,38 @@ class VoiceChat {
   playAudio(base64Audio) {
     const audio = new Audio(`data:audio/wav;base64,${base64Audio}`);
     audio.play().catch(e => console.error('Audio playback failed:', e));
+  }
+
+  queueAudio(base64Audio) {
+    this.audioQueue.push(base64Audio);
+    if (!this.isPlayingAudio) {
+      this.playNextAudioChunk();
+    }
+  }
+
+  playNextAudioChunk() {
+    if (this.audioQueue.length === 0) {
+      this.isPlayingAudio = false;
+      return;
+    }
+
+    this.isPlayingAudio = true;
+    const base64Audio = this.audioQueue.shift();
+    const audio = new Audio(`data:audio/wav;base64,${base64Audio}`);
+
+    audio.onended = () => {
+      this.playNextAudioChunk();
+    };
+
+    audio.onerror = (e) => {
+      console.error('Audio playback failed:', e);
+      this.playNextAudioChunk();
+    }
+
+    audio.play().catch(e => {
+        console.error('Audio play error:', e);
+        this.playNextAudioChunk();
+    });
   }
   
   scrollToBottom() {

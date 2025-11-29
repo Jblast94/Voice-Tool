@@ -26,23 +26,27 @@ from pydantic import BaseModel
 
 from config import Config, load_config, save_config
 from providers import LLMRouter
+from database import DatabaseManager
 
 
 # Global state
 config: Config = None
 llm_router: LLMRouter = None
+db: DatabaseManager = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize on startup"""
-    global config, llm_router
+    global config, llm_router, db
     config = load_config()
     llm_router = LLMRouter(config)
+    db = DatabaseManager(config)
     print("🎤 Voice Service started")
     print(f"   STT: RunPod ({config.stt.endpoint_id})")
     print(f"   TTS: RunPod ({config.tts.endpoint_id})")
     print(f"   LLM: {config.llm.active_provider}")
+    print(f"   DB: {'Supabase' if db.enabled else 'Disabled'}")
     yield
     print("Voice Service stopped")
 
@@ -104,6 +108,9 @@ class ConfigUpdate(BaseModel):
     tts_api_key: Optional[str] = None
     active_llm_provider: Optional[str] = None
     active_llm_model: Optional[str] = None
+    persistence_enabled: Optional[bool] = None
+    supabase_url: Optional[str] = None
+    supabase_key: Optional[str] = None
 
 
 # ============ STT (RunPod Faster Whisper) ============
@@ -463,6 +470,13 @@ async def api_update_config(update: ConfigUpdate):
     if update.active_llm_model:
         config.llm.active_model = update.active_llm_model
     
+    if update.persistence_enabled is not None:
+        config.persistence.enabled = update.persistence_enabled
+    if update.supabase_url:
+        config.persistence.supabase_url = update.supabase_url
+    if update.supabase_key:
+        config.persistence.supabase_key = update.supabase_key
+
     save_config(config)
     return {"status": "ok"}
 
@@ -491,7 +505,12 @@ manager = ConnectionManager()
 async def websocket_voice(websocket: WebSocket):
     """WebSocket for real-time voice chat"""
     await manager.connect(websocket)
+
+    # Load history if persistence is enabled
     conversation_history = []
+    if db.enabled:
+        history_data = await db.get_history()
+        conversation_history = [{"role": msg["role"], "content": msg["content"]} for msg in history_data]
     
     # TTS settings (can be updated via messages)
     tts_settings = {
@@ -521,32 +540,78 @@ async def websocket_voice(websocket: WebSocket):
                 
                 # Add to history and chat
                 conversation_history.append({"role": "user", "content": user_text})
+                if db.enabled:
+                    await db.save_message("user", user_text)
                 
                 await manager.send_json(websocket, {"type": "status", "message": "Thinking..."})
-                response_text = await llm_router.chat(conversation_history)
                 
-                conversation_history.append({"role": "assistant", "content": response_text})
+                # STREAMING LOGIC
+                response_text_acc = ""
+                sentence_buffer = ""
                 
-                await manager.send_json(websocket, {"type": "response", "text": response_text})
+                async for chunk in llm_router.chat_stream(conversation_history):
+                    response_text_acc += chunk
+                    sentence_buffer += chunk
+
+                    # Send text chunk to UI
+                    await manager.send_json(websocket, {"type": "response_chunk", "text": chunk})
+
+                    # Basic sentence detection
+                    if any(p in sentence_buffer for p in [". ", "? ", "! ", ".\n", "?\n", "!\n"]):
+                        # Find the split point
+                        for p in [". ", "? ", "! ", ".\n", "?\n", "!\n"]:
+                            if p in sentence_buffer:
+                                parts = sentence_buffer.split(p, 1)
+                                sentence_to_speak = parts[0] + p.strip()
+                                sentence_buffer = parts[1]
+
+                                # Synthesize this sentence
+                                await manager.send_json(websocket, {"type": "status", "message": "Speaking..."})
+                                try:
+                                    response_audio = await synthesize_speech(
+                                        sentence_to_speak,
+                                        exaggeration=tts_settings["exaggeration"],
+                                        temperature=tts_settings["temperature"],
+                                        cfg_weight=tts_settings["cfg_weight"],
+                                        audio_prompt_base64=tts_settings["audio_prompt_base64"]
+                                    )
+                                    audio_b64 = base64.b64encode(response_audio).decode('utf-8')
+                                    await manager.send_json(websocket, {
+                                        "type": "audio_chunk",
+                                        "audio_base64": audio_b64
+                                    })
+                                except Exception as e:
+                                    print(f"TTS Error on chunk: {e}")
+                                break
                 
-                # Synthesize with current TTS settings
-                await manager.send_json(websocket, {"type": "status", "message": "Synthesizing..."})
-                response_audio = await synthesize_speech(
-                    response_text,
-                    exaggeration=tts_settings["exaggeration"],
-                    temperature=tts_settings["temperature"],
-                    cfg_weight=tts_settings["cfg_weight"],
-                    audio_prompt_base64=tts_settings["audio_prompt_base64"]
-                )
-                audio_b64 = base64.b64encode(response_audio).decode('utf-8')
+                # Handle remaining buffer
+                if sentence_buffer.strip():
+                    try:
+                        response_audio = await synthesize_speech(
+                            sentence_buffer,
+                            exaggeration=tts_settings["exaggeration"],
+                            temperature=tts_settings["temperature"],
+                            cfg_weight=tts_settings["cfg_weight"],
+                            audio_prompt_base64=tts_settings["audio_prompt_base64"]
+                        )
+                        audio_b64 = base64.b64encode(response_audio).decode('utf-8')
+                        await manager.send_json(websocket, {
+                            "type": "audio_chunk",
+                            "audio_base64": audio_b64
+                        })
+                    except Exception as e:
+                        print(f"TTS Error on final chunk: {e}")
+
+                conversation_history.append({"role": "assistant", "content": response_text_acc})
+                if db.enabled:
+                    await db.save_message("assistant", response_text_acc)
                 
-                await manager.send_json(websocket, {
-                    "type": "audio",
-                    "audio_base64": audio_b64
-                })
+                await manager.send_json(websocket, {"type": "response_complete", "text": response_text_acc})
             
             elif data.get("type") == "clear":
                 conversation_history = []
+                if db.enabled:
+                    await db.clear_history()
                 await manager.send_json(websocket, {"type": "status", "message": "Conversation cleared"})
             
             elif data.get("type") == "settings":
@@ -562,26 +627,67 @@ async def websocket_voice(websocket: WebSocket):
                 await manager.send_json(websocket, {"type": "status", "message": "Settings updated"})
             
             elif data.get("type") == "text":
-                # Text-only chat
+                # Text-only chat (with optional TTS)
                 user_text = data.get("text", "")
                 conversation_history.append({"role": "user", "content": user_text})
+                if db.enabled:
+                    await db.save_message("user", user_text)
                 
-                response_text = await llm_router.chat(conversation_history)
-                conversation_history.append({"role": "assistant", "content": response_text})
+                response_text_acc = ""
                 
-                await manager.send_json(websocket, {"type": "response", "text": response_text})
-                
-                # Optionally synthesize if requested
                 if data.get("synthesize", False):
-                    response_audio = await synthesize_speech(
-                        response_text,
-                        exaggeration=tts_settings["exaggeration"],
-                        temperature=tts_settings["temperature"],
-                        cfg_weight=tts_settings["cfg_weight"],
-                        audio_prompt_base64=tts_settings["audio_prompt_base64"]
-                    )
-                    audio_b64 = base64.b64encode(response_audio).decode('utf-8')
-                    await manager.send_json(websocket, {"type": "audio", "audio_base64": audio_b64})
+                    # Use streaming logic similar to voice chat
+                    sentence_buffer = ""
+                    async for chunk in llm_router.chat_stream(conversation_history):
+                        response_text_acc += chunk
+                        sentence_buffer += chunk
+                        await manager.send_json(websocket, {"type": "response_chunk", "text": chunk})
+
+                        if any(p in sentence_buffer for p in [". ", "? ", "! ", ".\n", "?\n", "!\n"]):
+                            for p in [". ", "? ", "! ", ".\n", "?\n", "!\n"]:
+                                if p in sentence_buffer:
+                                    parts = sentence_buffer.split(p, 1)
+                                    sentence_to_speak = parts[0] + p.strip()
+                                    sentence_buffer = parts[1]
+
+                                    response_audio = await synthesize_speech(
+                                        sentence_to_speak,
+                                        exaggeration=tts_settings["exaggeration"],
+                                        temperature=tts_settings["temperature"],
+                                        cfg_weight=tts_settings["cfg_weight"],
+                                        audio_prompt_base64=tts_settings["audio_prompt_base64"]
+                                    )
+                                    audio_b64 = base64.b64encode(response_audio).decode('utf-8')
+                                    await manager.send_json(websocket, {
+                                        "type": "audio_chunk",
+                                        "audio_base64": audio_b64
+                                    })
+                                    break
+
+                    if sentence_buffer.strip():
+                         response_audio = await synthesize_speech(
+                            sentence_buffer,
+                            exaggeration=tts_settings["exaggeration"],
+                            temperature=tts_settings["temperature"],
+                            cfg_weight=tts_settings["cfg_weight"],
+                            audio_prompt_base64=tts_settings["audio_prompt_base64"]
+                        )
+                         audio_b64 = base64.b64encode(response_audio).decode('utf-8')
+                         await manager.send_json(websocket, {
+                            "type": "audio_chunk",
+                            "audio_base64": audio_b64
+                        })
+                else:
+                    # Just stream text
+                    async for chunk in llm_router.chat_stream(conversation_history):
+                        response_text_acc += chunk
+                        await manager.send_json(websocket, {"type": "response_chunk", "text": chunk})
+
+                conversation_history.append({"role": "assistant", "content": response_text_acc})
+                if db.enabled:
+                    await db.save_message("assistant", response_text_acc)
+
+                await manager.send_json(websocket, {"type": "response_complete", "text": response_text_acc})
     
     except WebSocketDisconnect:
         manager.disconnect(websocket)

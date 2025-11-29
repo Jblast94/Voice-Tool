@@ -26,6 +26,13 @@ class TTSConfig:
 
 
 @dataclass
+class PersistenceConfig:
+    enabled: bool = False
+    supabase_url: str = ""
+    supabase_key: str = ""
+
+
+@dataclass
 class LLMProvider:
     api_key: str = ""
     base_url: str = ""
@@ -85,6 +92,7 @@ class Config:
     stt: STTConfig = field(default_factory=STTConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
+    persistence: PersistenceConfig = field(default_factory=PersistenceConfig)
 
 
 def load_config() -> Config:
@@ -107,6 +115,12 @@ def load_config() -> Config:
                 config.tts.endpoint_id = data["tts"].get("endpoint_id", "")
                 config.tts.api_key = data["tts"].get("api_key", "")
             
+            # Persistence
+            if "persistence" in data:
+                config.persistence.enabled = data["persistence"].get("enabled", False)
+                config.persistence.supabase_url = data["persistence"].get("supabase_url", "")
+                config.persistence.supabase_key = data["persistence"].get("supabase_key", "")
+
             # LLM
             if "llm" in data:
                 config.llm.active_provider = data["llm"].get("active_provider", "openrouter")
@@ -145,6 +159,12 @@ def load_config() -> Config:
     if os.getenv("RUNPOD_TTS_API_KEY"):
         config.tts.api_key = os.getenv("RUNPOD_TTS_API_KEY")
     
+    if os.getenv("SUPABASE_URL"):
+        config.persistence.supabase_url = os.getenv("SUPABASE_URL")
+        config.persistence.enabled = True
+    if os.getenv("SUPABASE_KEY"):
+        config.persistence.supabase_key = os.getenv("SUPABASE_KEY")
+
     return config
 
 
@@ -160,6 +180,11 @@ def save_config(config: Config):
         "tts": {
             "endpoint_id": config.tts.endpoint_id,
             "api_key": config.tts.api_key
+        },
+        "persistence": {
+            "enabled": config.persistence.enabled,
+            "supabase_url": config.persistence.supabase_url,
+            "supabase_key": config.persistence.supabase_key
         },
         "llm": {
             "active_provider": config.llm.active_provider,
